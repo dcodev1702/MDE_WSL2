@@ -1,0 +1,6 @@
+# Local packaging output and downloaded installers
+*.intunewin
+*.msi
+*.log
+Output/
+Source/

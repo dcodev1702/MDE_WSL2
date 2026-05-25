@@ -1,0 +1,297 @@
+// MDE WSL2 Advanced Hunting Queries
+// Use these in Microsoft Defender Advanced Hunting.
+
+// 1. All WSL logical devices onboarded by the MDE WSL plug-in.
+DeviceInfo
+| where OSPlatform == "Linux" and isnotempty(HostDeviceId)
+| distinct WSLDeviceId = DeviceId, WSLDeviceName = DeviceName, HostDeviceId
+
+// 2. WSL logical devices mapped to their Windows hosts.
+DeviceInfo
+| where OSPlatform == "Linux" and isnotempty(HostDeviceId)
+| summarize LastSeen = max(Timestamp) by WSLDeviceId = DeviceId, WSLDeviceName = DeviceName, HostDeviceId
+| join kind=leftouter (
+    DeviceInfo
+    | where OSPlatform startswith "Windows"
+    | summarize HostLastSeen = max(Timestamp) by HostDeviceId = DeviceId, HostDeviceName = DeviceName
+) on HostDeviceId
+| project WSLDeviceName, WSLDeviceId, HostDeviceName, HostDeviceId, LastSeen, HostLastSeen
+
+// 3. Windows hosts where wsl.exe or wslhost.exe ran recently.
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName in~ ("wsl.exe", "wslhost.exe")
+| summarize LastWslUse = max(Timestamp), ProcessCount = count() by DeviceId, DeviceName
+| sort by LastWslUse desc
+
+// 4. Windows hosts with recent WSL process activity but no mapped WSL logical device.
+let HostsRunningWsl =
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName in~ ("wsl.exe", "wslhost.exe")
+| summarize LastWslUse = max(Timestamp), WslProcessCount = count() by HostDeviceId = DeviceId, HostDeviceName = DeviceName;
+let WslDevices =
+DeviceInfo
+| where OSPlatform == "Linux" and isnotempty(HostDeviceId)
+| summarize WslDeviceCount = dcount(DeviceId), LastWslDeviceSeen = max(Timestamp) by HostDeviceId;
+HostsRunningWsl
+| join kind=leftouter WslDevices on HostDeviceId
+| where isempty(WslDeviceCount)
+| project HostDeviceName, HostDeviceId, LastWslUse, WslProcessCount
+| sort by LastWslUse desc
+
+// 5. curl or wget run inside WSL logical devices.
+let WslEndpoints =
+DeviceInfo
+| where OSPlatform == "Linux" and isnotempty(HostDeviceId)
+| distinct DeviceId;
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName in~ ("curl", "wget")
+| where DeviceId in (WslEndpoints)
+| sort by Timestamp desc
+
+// 6. Windows devices in MachineGroup EUROPE with WSL2 observed.
+// DeviceProcessEvents shows WSL usage; DeviceInfo supplies the MachineGroup filter.
+let EuropeWindowsHosts =
+DeviceInfo
+| where MachineGroup == "EUROPE"
+| where OSPlatform startswith "Windows"
+| summarize DeviceInfoLastSeen = max(Timestamp) by DeviceId, DeviceName, MachineGroup, OSPlatform;
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where FileName in~ ("wsl.exe", "wslhost.exe")
+| summarize LastWsl2Observed = max(Timestamp), WslProcessEvents = count() by DeviceId
+| join kind=inner EuropeWindowsHosts on DeviceId
+| project DeviceName, DeviceId, MachineGroup, OSPlatform, LastWsl2Observed, WslProcessEvents, DeviceInfoLastSeen
+| sort by LastWsl2Observed desc
+
+// 7. Windows host devices in MachineGroup EUROPE with onboarded WSL2 logical devices.
+// This uses DeviceInfo for both sides: Linux WSL devices map to Windows hosts through HostDeviceId.
+let EuropeWindowsHostsByDeviceInfo =
+DeviceInfo
+| where MachineGroup == "EUROPE"
+| where OSPlatform startswith "Windows"
+| summarize arg_max(Timestamp, DeviceName, MachineGroup, OSPlatform) by DeviceId
+| project HostDeviceId = DeviceId,
+          HostDeviceName = DeviceName,
+          MachineGroup,
+          HostOSPlatform = OSPlatform,
+          HostLastSeen = Timestamp;
+let Wsl2DevicesByHost =
+DeviceInfo
+| where OSPlatform == "Linux" and isnotempty(HostDeviceId)
+| summarize Wsl2InstanceCount = dcount(DeviceId),
+            Wsl2DeviceNames = make_set(DeviceName, 50),
+            LastWsl2Seen = max(Timestamp)
+  by HostDeviceId;
+EuropeWindowsHostsByDeviceInfo
+| join kind=inner Wsl2DevicesByHost on HostDeviceId
+| project HostDeviceName,
+          HostDeviceId,
+          MachineGroup,
+          HostOSPlatform,
+          Wsl2InstanceCount,
+          Wsl2DeviceNames,
+          LastWsl2Seen,
+          HostLastSeen
+| sort by LastWsl2Seen desc
+
+// 8. Best-effort WSL2 discovery before the MDE WSL2 plug-in is installed.
+// Without the plug-in, MDE does not create Linux WSL logical devices in DeviceInfo.
+// This query uses Windows host evidence: TVM software inventory, WSL process telemetry,
+// and registry events for WSL distro version 2. Uncomment the MachineGroup line to scope it.
+let Lookback = 30d;
+let WindowsHosts =
+DeviceInfo
+| where Timestamp > ago(Lookback)
+| where OSPlatform startswith "Windows"
+// | where MachineGroup == "EUROPE"
+| summarize arg_max(Timestamp, DeviceName, MachineGroup, OSPlatform, OSVersion) by DeviceId
+| project DeviceId, DeviceName, MachineGroup, OSPlatform, OSVersion, DeviceInfoLastSeen = Timestamp;
+let SoftwareEvidence =
+DeviceTvmSoftwareInventory
+| where SoftwareVendor has "Microsoft"
+| where SoftwareName contains "Windows Subsystem for Linux"
+   or SoftwareName contains "windows_subsystem_for_linux"
+   or SoftwareName =~ "wsl"
+| summarize SoftwareEvidence = make_set(strcat(SoftwareName, " ", SoftwareVersion), 20) by DeviceId;
+let RuntimeEvidence =
+DeviceProcessEvents
+| where Timestamp > ago(Lookback)
+| where FileName has_any ("wsl", "vmmem", "lxss")
+    or ProcessCommandLine has_any ("wsl", "vmmem", "lxss")
+    or FolderPath has_any ("wsl", "vmmem", "lxss")
+| summarize LastRuntimeEvidence = max(Timestamp),
+            RuntimeProcessNames = make_set(FileName, 20),
+            RuntimeCommandLines = make_set(ProcessCommandLine, 20)
+  by DeviceId;
+let Wsl2RegistryEvidence =
+DeviceRegistryEvents
+| where Timestamp > ago(90d)
+| where RegistryKey contains @"\Software\Microsoft\Windows\CurrentVersion\Lxss"
+| where RegistryValueName =~ "Version" and RegistryValueData == "2"
+| summarize LastWsl2RegistryEvidence = max(Timestamp),
+            Wsl2RegistryKeys = make_set(RegistryKey, 20)
+  by DeviceId;
+WindowsHosts
+| join kind=leftouter SoftwareEvidence on DeviceId
+| join kind=leftouter RuntimeEvidence on DeviceId
+| join kind=leftouter Wsl2RegistryEvidence on DeviceId
+| extend EvidenceSources = strcat(
+    iif(coalesce(array_length(SoftwareEvidence), 0) > 0, "SoftwareInventory;", ""),
+    iif(coalesce(array_length(RuntimeProcessNames), 0) > 0, "RuntimeProcessTelemetry;", ""),
+    iif(coalesce(array_length(Wsl2RegistryKeys), 0) > 0, "Wsl2RegistryTelemetry;", "")
+)
+| where EvidenceSources != ""
+| extend Confidence = case(
+    coalesce(array_length(Wsl2RegistryKeys), 0) > 0 or tostring(RuntimeProcessNames) has "vmmem", "High - WSL2-specific evidence",
+    coalesce(array_length(RuntimeProcessNames), 0) > 0 and coalesce(array_length(SoftwareEvidence), 0) > 0, "Medium - WSL installed and used",
+    "Low - WSL evidence observed"
+)
+| project DeviceName,
+          DeviceId,
+          MachineGroup,
+          OSPlatform,
+          OSVersion,
+          Confidence,
+          EvidenceSources,
+          SoftwareEvidence,
+          RuntimeProcessNames,
+          LastRuntimeEvidence,
+          LastWsl2RegistryEvidence,
+          DeviceInfoLastSeen
+| sort by Confidence asc, LastRuntimeEvidence desc
+
+// 9. WSL/vmmem process-name discovery.
+// Run this when vmmemWSL.exe does not appear; tenants may surface related telemetry under slightly different names.
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where FileName has_any ("wsl", "vmmem", "lxss")
+    or ProcessCommandLine has_any ("wsl", "vmmem", "lxss")
+    or InitiatingProcessFileName has_any ("wsl", "vmmem", "lxss")
+    or InitiatingProcessCommandLine has_any ("wsl", "vmmem", "lxss")
+| summarize EventCount = count(),
+                DeviceCount = dcount(DeviceId),
+                SampleDevices = make_set(DeviceName, 10),
+                SampleCommandLines = make_set(ProcessCommandLine, 10),
+                SampleInitiatingProcessNames = make_set(InitiatingProcessFileName, 10)
+  by FileName, FolderPath
+| sort by EventCount desc
+
+// 9a. Unique Windows devices in MachineGroup EUROPE with WSL/vmmem/lxss process evidence.
+let Lookback = 30d;
+let EuropeWindowsDevices =
+DeviceInfo
+| where Timestamp > ago(Lookback)
+| where MachineGroup == "EUROPE"
+| where OSPlatform startswith "Windows"
+| summarize arg_max(Timestamp, DeviceName, MachineGroup, OSPlatform, OSVersion) by DeviceId;
+DeviceProcessEvents
+| where Timestamp > ago(Lookback)
+| where FileName has_any ("wsl", "vmmem", "lxss")
+    or ProcessCommandLine has_any ("wsl", "vmmem", "lxss")
+    or InitiatingProcessFileName has_any ("wsl", "vmmem", "lxss")
+    or InitiatingProcessCommandLine has_any ("wsl", "vmmem", "lxss")
+| summarize LastWslEvidence = max(Timestamp),
+                EventCount = count(),
+                ProcessNames = make_set(FileName, 20),
+                SampleCommandLines = make_set(ProcessCommandLine, 10),
+                SampleInitiatingProcessNames = make_set(InitiatingProcessFileName, 10)
+  by DeviceId
+| join kind=inner EuropeWindowsDevices on DeviceId
+| project DeviceName,
+             DeviceId,
+             MachineGroup,
+             OSPlatform,
+             OSVersion,
+             LastWslEvidence,
+             EventCount,
+             ProcessNames,
+             SampleCommandLines,
+             SampleInitiatingProcessNames
+| sort by LastWslEvidence desc
+
+// 9b. Unique Windows devices in MachineGroup EUROPE with WSL/vmmem/lxss evidence
+// plus a column showing whether an associated MDE-visible Linux WSL device exists.
+// If an associated Linux device exists through DeviceInfo.HostDeviceId, the MDE WSL2 plug-in
+// is installed/onboarded enough for Defender to see the WSL instance.
+let Lookback = 30d;
+let EuropeWindowsDevices =
+DeviceInfo
+| where Timestamp > ago(Lookback)
+| where MachineGroup == "EUROPE"
+| where OSPlatform startswith "Windows"
+| summarize arg_max(Timestamp, DeviceName, MachineGroup, OSPlatform, OSVersion) by DeviceId;
+let WindowsDevicesWithWslEvidence =
+DeviceProcessEvents
+| where Timestamp > ago(Lookback)
+| where FileName has_any ("wsl", "vmmem", "lxss")
+    or ProcessCommandLine has_any ("wsl", "vmmem", "lxss")
+    or InitiatingProcessFileName has_any ("wsl", "vmmem", "lxss")
+    or InitiatingProcessCommandLine has_any ("wsl", "vmmem", "lxss")
+| summarize LastWslEvidence = max(Timestamp),
+                EventCount = count(),
+                ProcessNames = make_set(FileName, 20),
+                SampleCommandLines = make_set(ProcessCommandLine, 10),
+                SampleInitiatingProcessNames = make_set(InitiatingProcessFileName, 10)
+  by DeviceId
+| join kind=inner EuropeWindowsDevices on DeviceId;
+let AssociatedMdeWslLinuxDevices =
+DeviceInfo
+| where Timestamp > ago(Lookback)
+| where OSPlatform == "Linux"
+| where isnotempty(HostDeviceId)
+| summarize MdeWslLinuxDeviceCount = dcount(DeviceId),
+                AssociatedLinuxDeviceNames = make_set(DeviceName, 50),
+                AssociatedLinuxDeviceIds = make_set(DeviceId, 50),
+                LastAssociatedLinuxDeviceSeen = max(Timestamp)
+  by HostDeviceId;
+WindowsDevicesWithWslEvidence
+| join kind=leftouter AssociatedMdeWslLinuxDevices on $left.DeviceId == $right.HostDeviceId
+| extend MdeWsl2PluginInstalledOnAssociatedLinuxDevice = iff(coalesce(MdeWslLinuxDeviceCount, 0) > 0, "Yes", "No")
+| project DeviceName,
+             DeviceId,
+             MachineGroup,
+             OSPlatform,
+             OSVersion,
+             LastWslEvidence,
+             EventCount,
+             ProcessNames,
+             MdeWsl2PluginInstalledOnAssociatedLinuxDevice,
+             MdeWslLinuxDeviceCount,
+             AssociatedLinuxDeviceNames,
+             AssociatedLinuxDeviceIds,
+             LastAssociatedLinuxDeviceSeen,
+             SampleCommandLines,
+             SampleInitiatingProcessNames
+| sort by MdeWsl2PluginInstalledOnAssociatedLinuxDevice asc, LastWslEvidence desc
+
+// 10. High-confidence pre-plugin WSL2 discovery without depending on vmmemWSL process telemetry.
+// This is usually the best fallback when vmmemWSL is not emitted in DeviceProcessEvents.
+let RegistryLookback = 180d;
+let HostLookback = 30d;
+let WindowsHostsForWsl2Registry =
+DeviceInfo
+| where Timestamp > ago(HostLookback)
+| where OSPlatform startswith "Windows"
+// | where MachineGroup == "EUROPE"
+| summarize arg_max(Timestamp, DeviceName, MachineGroup, OSPlatform, OSVersion) by DeviceId;
+DeviceRegistryEvents
+| where Timestamp > ago(RegistryLookback)
+| where RegistryKey has @"\Software\Microsoft\Windows\CurrentVersion\Lxss\"
+| where RegistryValueName =~ "Version" and RegistryValueData == "2"
+| summarize LastWsl2RegistryEvidence = max(Timestamp),
+                Wsl2DistroCountObserved = dcount(RegistryKey),
+                Wsl2RegistryKeys = make_set(RegistryKey, 20)
+  by DeviceId
+| join kind=inner WindowsHostsForWsl2Registry on DeviceId
+| project DeviceName,
+             DeviceId,
+             MachineGroup,
+             OSPlatform,
+             OSVersion,
+             LastWsl2RegistryEvidence,
+             Wsl2DistroCountObserved,
+             Wsl2RegistryKeys
+| sort by LastWsl2RegistryEvidence desc

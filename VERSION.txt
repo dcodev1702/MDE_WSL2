@@ -1,0 +1,2 @@
+mde_wsl2_intune artifacts
+Generated: 2026-05-25
